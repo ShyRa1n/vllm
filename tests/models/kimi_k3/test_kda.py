@@ -677,9 +677,11 @@ def test_kda_spec_decode_correctness(
         pytest.param(True, False, None, True, id="aligned"),
     ],
 )
+@pytest.mark.parametrize("key_decay_records", [False, True], ids=["raw", "key-decay"])
 @pytest.mark.parametrize("accepted", [(2, 8), (3, 4), (5, 8)])
 @torch.inference_mode()
 def test_kda_recoverssm_verify_and_group_commit(
+    key_decay_records: bool,
     accepted: tuple[int, int],
     monkeypatch: pytest.MonkeyPatch,
     lower_bound: float | None,
@@ -791,6 +793,7 @@ def test_kda_recoverssm_verify_and_group_commit(
             dim,
             torch.bfloat16,
             DEVICE,
+            key_decay_records=key_decay_records,
         )
         layer = SimpleNamespace(
             kv_cache=(conv_state, checkpoint),
@@ -835,6 +838,14 @@ def test_kda_recoverssm_verify_and_group_commit(
                 A_log.exp().view(1, 1, num_heads, 1) * gate_input
             )
         beta = raw_beta.float().sigmoid()
+        first, second = records.key_gate[:num_seqs].transpose(1, 2).chunk(2, dim=-1)
+        for actual, expected in (
+            (first, normalized_k if key_decay_records else k),
+            (second, gate.exp() if key_decay_records else raw_g),
+        ):
+            torch.testing.assert_close(
+                actual, expected.reshape_as(actual).to(actual.dtype)
+            )
 
         reference_output = []
         committed_states = checkpoint.clone()

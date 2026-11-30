@@ -143,7 +143,7 @@ def _kda_recoverssm_verify_kernel(
         dt_bias = tl.load(dt_bias_ptr + pid_h * K + offs_k, mask=mask_k, other=0.0).to(
             tl.float32
         )
-        updated_state, correction = _kda_recurrent_step(
+        updated_state, correction, _, _ = _kda_recurrent_step(
             state,
             k,
             v,

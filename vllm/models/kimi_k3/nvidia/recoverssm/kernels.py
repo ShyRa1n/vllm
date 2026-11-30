@@ -226,9 +226,11 @@ class CuteRecoverSSMVerify:
         [slots, 3HK, Q + 2] (dim first) or [slots, Q + 2, 3HK] page view.
         Request `b` writes its verify records to row `b` of `records`.
 
-        Returns False without launching when an activation does not start on a
-        16-byte boundary (e.g. for an odd token offset into projection rows that
+        Returns False for normalized key/decay records or an activation without a
+        16-byte aligned address (e.g. an odd token offset into projection rows that
         are not 16-byte aligned): the caller then runs the Triton verify."""
+        if records.key_decay_records:
+            return False  # Let the Triton verify write the requested record format.
         correction, key_gate = records.correction, records.key_gate
         static = (state, A_log, dt_bias, correction, key_gate, conv_state, conv_weight)
         key = tuple((t.data_ptr(), t.stride()) for t in static)

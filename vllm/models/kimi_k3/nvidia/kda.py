@@ -721,6 +721,18 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         self.recoverssm_records: KDARecoverSSMRecords | None = None
         self.recoverssm_verify: CuteRecoverSSMVerify | None = None
         if self.use_recoverssm:
+            supported, reason = can_use_cute_recoverssm(
+                head_dim=self.head_dim,
+                window=self.spec_query_len,
+                conv_width=self.conv_size,
+                has_conv_bias=self.conv1d.bias is not None,
+                activation_dtype=vllm_config.model_config.dtype,
+                conv_state_dtype=conv_state_dtype,
+                state_dtype=recurrent_state_dtype,
+                conv_weight_dtype=self.conv1d.weight.dtype,
+                lower_bound=self.gate_lower_bound,
+            )
+            self.recoverssm_backend = "cute" if supported else "triton"
             self.recoverssm_records = KDARecoverSSMRecords.allocate(
                 vllm_config.scheduler_config.max_num_seqs,
                 self.local_num_heads,
@@ -728,6 +740,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 self.head_dim,
                 vllm_config.model_config.dtype,
                 self.conv1d.weight.device,
+                key_decay_records=self.recoverssm_backend == "triton",
             )
             max_num_seqs = vllm_config.scheduler_config.max_num_seqs
             records_bytes = len(kda_config["kda_layers"]) * sum(
@@ -744,18 +757,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 max_num_seqs,
                 records_bytes / max_num_seqs / 2**20,
             )
-            supported, reason = can_use_cute_recoverssm(
-                head_dim=self.head_dim,
-                window=self.spec_query_len,
-                conv_width=self.conv_size,
-                has_conv_bias=self.conv1d.bias is not None,
-                activation_dtype=vllm_config.model_config.dtype,
-                conv_state_dtype=conv_state_dtype,
-                state_dtype=recurrent_state_dtype,
-                conv_weight_dtype=self.conv1d.weight.dtype,
-                lower_bound=self.gate_lower_bound,
-            )
-            self.recoverssm_backend = "cute" if supported else "triton"
             if self.recoverssm_backend == "triton":
                 logger.info_once(
                     "Using the Triton KDA RecoverSSM verify and commit: the CuTe "

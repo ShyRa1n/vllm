@@ -3,7 +3,7 @@
 """Kimi-K3 RecoverSSM speculative verify and accepted-state recovery."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import torch
@@ -54,10 +54,12 @@ def _kda_recurrent_step(
         USE_LOWER_BOUND,
     )
 
-    state *= tl.exp(gate)[None, :]
+    decay = tl.exp(gate)
+    state *= decay[None, :]
     correction = v - tl.sum(state * normalized_k[None, :], axis=1)
     correction *= tl.sigmoid(raw_beta)
-    return state + correction[:, None] * normalized_k[None, :], correction
+    state += correction[:, None] * normalized_k[None, :]
+    return state, correction, normalized_k, decay
 
 
 @triton.jit
@@ -103,6 +105,7 @@ def _kda_recoverssm_verify_kernel(
     BV: tl.constexpr,
     SPEC_QUERY_LEN: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
+    KEY_DECAY_RECORDS: tl.constexpr,
 ):
     pid_v = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -174,7 +177,7 @@ def _kda_recoverssm_verify_kernel(
         dt_bias = tl.load(dt_bias_ptr + pid_h * K + offs_k, mask=mask_k, other=0.0).to(
             tl.float32
         )
-        updated_state, correction = _kda_recurrent_step(
+        updated_state, correction, normalized_k, decay = _kda_recurrent_step(
             state,
             k,
             v,
@@ -214,12 +217,12 @@ def _kda_recoverssm_verify_kernel(
             )
             tl.store(
                 kg_ptr + offs_k * stride_kg_dim,
-                k,
+                normalized_k if KEY_DECAY_RECORDS else k,
                 mask=token_valid & mask_k,
             )
             tl.store(
                 kg_ptr + (K + offs_k) * stride_kg_dim,
-                raw_g,
+                decay if KEY_DECAY_RECORDS else raw_g,
                 mask=token_valid & mask_k,
             )
 
@@ -439,6 +442,7 @@ def _commit_kda_state_kernel(
     NUM_HEADS: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
     ALIGN_MODE: tl.constexpr,
+    KEY_DECAY_RECORDS: tl.constexpr = False,
 ):
     pid_v = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -495,20 +499,21 @@ def _commit_kda_state_kernel(
         + offs_k[None, :] * stride_state_k
     )
     initial_state = tl.load(state_ptrs, mask=mask_state, other=0.0).to(tl.float32)
-    A = tl.exp(
-        tl.load(A_log_ptr + pid_l * stride_A_layer + pid_h * stride_A_head).to(
-            tl.float32
+    if not KEY_DECAY_RECORDS:
+        A = tl.exp(
+            tl.load(A_log_ptr + pid_l * stride_A_layer + pid_h * stride_A_head).to(
+                tl.float32
+            )
         )
-    )
 
-    dt_bias = tl.load(
-        dt_bias_ptr
-        + pid_l * stride_dt_bias_layer
-        + pid_h * stride_dt_bias_head
-        + offs_k * stride_dt_bias_dim,
-        mask=mask_k,
-        other=0.0,
-    ).to(tl.float32)
+        dt_bias = tl.load(
+            dt_bias_ptr
+            + pid_l * stride_dt_bias_layer
+            + pid_h * stride_dt_bias_head
+            + offs_k * stride_dt_bias_dim,
+            mask=mask_k,
+            other=0.0,
+        ).to(tl.float32)
     final_decay = tl.full([BK], 1.0, tl.float32)
     final_correction = tl.zeros([BV, BK], tl.float32)
     boundary_decay = tl.full([BK], 1.0, tl.float32)
@@ -520,7 +525,7 @@ def _commit_kda_state_kernel(
             correction_cache_ptr + token_offset * stride_correction_cache_pos
         )
         kg_ptr = kg_cache_ptr + token_offset * stride_kg_cache_pos
-        k = tl.load(
+        recorded_k = tl.load(
             kg_ptr + offs_k * stride_kg_cache_dim,
             mask=mask_k,
             other=0.0,
@@ -530,21 +535,19 @@ def _commit_kda_state_kernel(
             mask=mask_v,
             other=0.0,
         ).to(tl.float32)
-        raw_g = tl.load(
+        recorded_gate = tl.load(
             kg_ptr + (K + offs_k) * stride_kg_cache_dim,
             mask=mask_k,
             other=0.0,
         ).to(tl.float32)
-        normalized_k = k * tl.rsqrt(tl.sum(k * k) + 1e-6)
-        gate = _kda_gate(
-            raw_g,
-            dt_bias,
-            A,
-            lower_bound,
-            USE_LOWER_BOUND,
-        )
+        if KEY_DECAY_RECORDS:
+            normalized_k = recorded_k
+            decay = recorded_gate
+        else:
+            normalized_k = recorded_k * tl.rsqrt(tl.sum(recorded_k * recorded_k) + 1e-6)
+            gate = _kda_gate(recorded_gate, dt_bias, A, lower_bound, USE_LOWER_BOUND)
+            decay = tl.exp(gate)
         update = correction[:, None] * normalized_k[None, :]
-        decay = tl.exp(gate)
         final_correction += update * final_decay[None, :]
         final_decay *= decay
         if ALIGN_MODE:
@@ -588,12 +591,14 @@ class KDARecoverSSMRecords:
 
     Per request of a speculative step (its row in the step's speculative batch),
     head and verified token: the FP32 correction `u_t` [V] and the activation
-    dtype key and raw gate [2K]. A verify writes them and the commit after sampling
+    dtype pair [2K]: (normalized key, decay) for paired Triton kernels and
+    (key, raw gate) for raw-record consumers. Verify writes them and commit
     reads them; they are not part of a request's state and so are not stored in
     the KV cache."""
 
     correction: torch.Tensor  # [max_num_reqs, H, Q, V] float32
     key_gate: torch.Tensor  # [max_num_reqs, H, Q, 2K] activation dtype
+    key_decay_records: bool = field(default=False, kw_only=True)
 
     @classmethod
     def allocate(
@@ -604,11 +609,14 @@ class KDARecoverSSMRecords:
         head_dim: int,
         dtype: torch.dtype,
         device: torch.device,
+        *,
+        key_decay_records: bool = False,
     ) -> "KDARecoverSSMRecords":
         shape = (max_num_reqs, num_heads, spec_query_len)
         return cls(
             torch.empty((*shape, head_dim), dtype=torch.float32, device=device),
             torch.empty((*shape, 2 * head_dim), dtype=dtype, device=device),
+            key_decay_records=key_decay_records,
         )
 
 
@@ -733,6 +741,7 @@ def kda_recoverssm_verify(
         BV=block_v,
         SPEC_QUERY_LEN=spec_query_len,
         USE_LOWER_BOUND=lower_bound is not None,
+        KEY_DECAY_RECORDS=records.key_decay_records,
         num_warps=4,
         num_stages=2,
     )
@@ -767,6 +776,7 @@ class KDARecoverSSMCommitContext:
     # The kernel folding the accepted tokens into the state (the commit plan
     # and the conv state compaction are Triton for both).
     backend: Literal["cute", "triton"] = "triton"
+    key_decay_records: bool = False
 
     @classmethod
     def create(
@@ -785,6 +795,14 @@ class KDARecoverSSMCommitContext:
         checkpoints = [layer.kv_cache[1] for layer in layers]
         correction_caches = [layer.recoverssm_records.correction for layer in layers]
         kg_caches = [layer.recoverssm_records.key_gate for layer in layers]
+        key_decay_records = layers[0].recoverssm_records.key_decay_records
+        if any(
+            layer.recoverssm_records.key_decay_records != key_decay_records
+            for layer in layers
+        ):
+            raise ValueError("KDA RecoverSSM layers need matching record formats")
+        if key_decay_records and backend != "triton":
+            raise ValueError("KDA key/decay records require a Triton commit")
         A_log = [layer.A_log for layer in layers]
         dt_bias = [
             layer.dt_bias.view(layer.local_num_heads, layer.head_dim)
@@ -884,6 +902,7 @@ class KDARecoverSSMCommitContext:
             lower_bound=lower_bounds.pop(),
             spec_query_len=spec_query_len,
             backend=backend,
+            key_decay_records=key_decay_records,
         )
 
     def commit(
@@ -1043,6 +1062,7 @@ class KDARecoverSSMCommitContext:
             BV=block_v,
             NUM_HEADS=num_heads,
             USE_LOWER_BOUND=self.lower_bound is not None,
+            KEY_DECAY_RECORDS=self.key_decay_records,
             ALIGN_MODE=block_table is not None,
             num_warps=4,
             num_stages=2,
